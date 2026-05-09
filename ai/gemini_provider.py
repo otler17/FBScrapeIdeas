@@ -15,7 +15,12 @@ from google.api_core import exceptions as core_exceptions
 from google.api_core import retry, retry_async
 
 from ai.base_provider import AIProvider
-from ai.prompts import get_comment_analysis_prompt, get_post_categorization_prompt
+from ai.json_utils import extract_json_object
+from ai.prompts import (
+    get_comment_analysis_prompt,
+    get_comments_in_post_context_prompt,
+    get_post_categorization_prompt,
+)
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
@@ -97,12 +102,53 @@ class GeminiProvider(AIProvider):
     def get_model_name(self) -> str:
         return self._model_name
 
+    def complete_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        response_schema: dict | None = None,
+        temperature: float = 0.2,
+    ) -> dict:
+        """
+        One-shot JSON completion via Gemini's generate_content.
+
+        Uses ``response_mime_type=application/json``; if a response_schema is
+        provided we pass it to Gemini for structured output. Falls back to
+        multi-strategy text extraction on parse failure.
+        """
+        # Combine system + user as a single prompt; Gemini treats system
+        # instructions via system_instruction kwarg which isn't uniformly
+        # supported across model versions, so we inline.
+        prompt = f"{system_prompt}\n\n{user_prompt}"
+
+        generation_config: dict = {
+            "response_mime_type": "application/json",
+            "temperature": temperature,
+        }
+        if response_schema:
+            generation_config["response_schema"] = response_schema
+
+        response = self._model.generate_content(prompt, generation_config=generation_config)
+        if not response or not getattr(response, "candidates", None):
+            block_reason = (
+                response.prompt_feedback.block_reason
+                if response and hasattr(response, "prompt_feedback") and response.prompt_feedback
+                else "unknown"
+            )
+            raise ValueError(f"Gemini returned no candidates (block reason: {block_reason})")
+
+        text = response.text or ""
+        return extract_json_object(text)
+
     def list_available_models(self) -> list[str]:
         """List all available Gemini models."""
         return list_gemini_models(self.api_key)
 
     async def analyze_posts_batch(
-        self, posts: list[dict], custom_prompt: str | None = None
+        self,
+        posts: list[dict],
+        custom_prompt: str | None = None,
+        user_focus: str | None = None,
     ) -> list[dict]:
         """
         Analyze a batch of posts using Gemini API.
@@ -134,7 +180,7 @@ class GeminiProvider(AIProvider):
         )
 
         # Build prompt
-        base_prompt = custom_prompt or get_post_categorization_prompt()
+        base_prompt = custom_prompt or get_post_categorization_prompt(user_focus=user_focus)
         prompt_parts = [base_prompt, "\n\nPosts:\n"]
 
         post_id_map = {post["internal_post_id"]: post for post in posts}
@@ -178,7 +224,9 @@ class GeminiProvider(AIProvider):
                 logging.error(f"Gemini response was not a list: {response.text}")
                 return []
 
-            return self._map_post_results(categorized_results_list, post_id_map, posts)
+            return self._map_post_results(
+                categorized_results_list, post_id_map, posts, user_focus=user_focus
+            )
 
         except core_exceptions.ResourceExhausted as e:
             logging.error(f"API rate limit exceeded: {e}")
@@ -194,7 +242,11 @@ class GeminiProvider(AIProvider):
             return []
 
     def _map_post_results(
-        self, ai_results: list[dict], post_id_map: dict, posts: list[dict]
+        self,
+        ai_results: list[dict],
+        post_id_map: dict,
+        posts: list[dict],
+        user_focus: str | None = None,
     ) -> list[dict]:
         """Map AI results back to original posts."""
         mapped_results = []
@@ -228,15 +280,24 @@ class GeminiProvider(AIProvider):
 
             if original_post:
                 combined_data = original_post.copy()
+                rel_score = ai_result.get("relevanceScore")
+                try:
+                    rel_score = float(rel_score) if rel_score is not None else None
+                except (TypeError, ValueError):
+                    rel_score = None
                 combined_data.update(
                     {
                         "ai_category": ai_result.get("category"),
                         "ai_sub_category": ai_result.get("subCategory"),
-                        "ai_keywords": json.dumps(ai_result.get("keywords", [])),
+                        "ai_keywords": ai_result.get("keywords", []),
                         "ai_summary": ai_result.get("summary"),
                         "ai_is_potential_idea": int(ai_result.get("isPotentialIdea", False)),
                         "ai_reasoning": ai_result.get("reasoning"),
-                        "ai_raw_response": json.dumps(ai_result),
+                        "ai_raw_response": ai_result,
+                        "ai_relevance_score": rel_score,
+                        "ai_relevance_reason": ai_result.get("relevanceReason"),
+                        "ai_focus_snapshot": user_focus,
+                        "ai_is_noise": int(bool(ai_result.get("isNoise", False))),
                         "is_processed_by_ai": 1,
                         "last_ai_processing_at": int(time.time()),
                     }
@@ -362,8 +423,8 @@ class GeminiProvider(AIProvider):
                     {
                         "ai_comment_category": ai_result.get("category"),
                         "ai_comment_sentiment": ai_result.get("sentiment"),
-                        "ai_comment_keywords": json.dumps(ai_result.get("keywords", [])),
-                        "ai_comment_raw_response": json.dumps(ai_result),
+                        "ai_comment_keywords": ai_result.get("keywords", []),
+                        "ai_comment_raw_response": ai_result,
                     }
                 )
                 mapped_results.append(combined_data)
@@ -372,3 +433,126 @@ class GeminiProvider(AIProvider):
 
         logging.info(f"Successfully analyzed and mapped {len(mapped_results)} comments.")
         return mapped_results
+
+    def analyze_post_with_comments(
+        self,
+        post: dict,
+        comments: list[dict],
+        user_focus: str | None = None,
+    ) -> dict:
+        """Analyze one post and its comments together for context-aware scoring."""
+        if not post:
+            return {"post": None, "comments": []}
+
+        post_id = post.get("internal_post_id")
+        system_prompt = get_comments_in_post_context_prompt(
+            include_schema=True, user_focus=user_focus
+        )
+        comment_id_map: dict = {}
+        user_parts = [
+            f"[POST_ID_{post_id}]\n{(post.get('post_content_raw') or '').strip()}\n\n",
+            "[COMMENTS UNDER THIS POST]\n",
+        ]
+        for comment in comments or []:
+            cid = comment.get("comment_id")
+            comment_id_map[cid] = comment
+            user_parts.append(
+                f"[COMMENT_ID_{cid}]: {(comment.get('comment_text') or '').strip()}\n"
+            )
+        if not comment_id_map:
+            user_parts.append("(no comments yet)\n")
+
+        try:
+            parsed = self.complete_json(
+                system_prompt=system_prompt,
+                user_prompt="".join(user_parts),
+                temperature=0.3,
+            )
+            return self._map_joint_result(parsed, post, comment_id_map, user_focus)
+        except Exception as e:
+            logging.error(f"Gemini joint analysis failed: {type(e).__name__}: {e}")
+            return {"post": None, "comments": []}
+
+    def _map_joint_result(
+        self,
+        parsed: dict,
+        post: dict,
+        comment_id_map: dict,
+        user_focus: str | None,
+    ) -> dict:
+        out_post = None
+        out_comments: list[dict] = []
+        now = int(time.time())
+
+        post_block = parsed.get("post") if isinstance(parsed, dict) else None
+        if isinstance(post_block, dict):
+            try:
+                rel = post_block.get("relevanceScore")
+                rel = float(rel) if rel is not None else None
+            except (TypeError, ValueError):
+                rel = None
+            mapped = post.copy()
+            mapped.update(
+                {
+                    "ai_category": post_block.get("category"),
+                    "ai_sub_category": post_block.get("subCategory"),
+                    "ai_keywords": post_block.get("keywords", []),
+                    "ai_summary": post_block.get("summary"),
+                    "ai_is_potential_idea": int(bool(post_block.get("isPotentialIdea", False))),
+                    "ai_reasoning": post_block.get("relevanceReason")
+                    or post_block.get("reasoning"),
+                    "ai_raw_response": post_block,
+                    "ai_relevance_score": rel,
+                    "ai_relevance_reason": post_block.get("relevanceReason"),
+                    "ai_focus_snapshot": user_focus,
+                    "ai_is_noise": int(bool(post_block.get("isNoise", False))),
+                    "is_processed_by_ai": 1,
+                    "last_ai_processing_at": now,
+                }
+            )
+            out_post = mapped
+
+        comments_block = parsed.get("comments") if isinstance(parsed, dict) else None
+        if isinstance(comments_block, list):
+            for ai_c in comments_block:
+                if not isinstance(ai_c, dict):
+                    continue
+                cid = self._parse_comment_id(ai_c.get("comment_id") or ai_c.get("commentId"))
+                original = comment_id_map.get(cid) if cid is not None else None
+                if not original:
+                    continue
+                try:
+                    rel = ai_c.get("relevanceScore")
+                    rel = float(rel) if rel is not None else None
+                except (TypeError, ValueError):
+                    rel = None
+                mapped_c = original.copy()
+                mapped_c.update(
+                    {
+                        "ai_comment_category": ai_c.get("category"),
+                        "ai_comment_sentiment": ai_c.get("sentiment"),
+                        "ai_comment_keywords": ai_c.get("keywords", []),
+                        "ai_comment_raw_response": ai_c,
+                        "ai_relevance_score": rel,
+                        "ai_relevance_reason": ai_c.get("relevanceReason"),
+                        "ai_focus_snapshot": user_focus,
+                        "ai_is_noise": int(bool(ai_c.get("isNoise", False))),
+                        "ai_role_in_thread": ai_c.get("role_in_thread"),
+                        "ai_post_relation": ai_c.get("post_relation"),
+                        "ai_useful_excerpt": ai_c.get("useful_excerpt"),
+                    }
+                )
+                out_comments.append(mapped_c)
+
+        return {"post": out_post, "comments": out_comments}
+
+    @staticmethod
+    def _parse_comment_id(value) -> int | None:
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.startswith("COMMENT_ID_"):
+            try:
+                return int(value.replace("COMMENT_ID_", ""))
+            except ValueError:
+                return None
+        return None

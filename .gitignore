@@ -3,4 +3,39 @@
 .pytest_cache
 __pycache__
 insights.db
-.vscode
+.vscode# --- recommended entries (generated) ---
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+# Virtual envs
+venv/
+# Byte-compiled / eggs / dist / build
+build/
+dist/
+*.egg-info/
+# Database
+*.db
+*.db.bak
+*.sqlite3
+*.sqlite
+# Exports and data
+export/
+exports/
+*.csv
+final_database_export_*
+all_database_*
+all_opportunities_*
+phone_numbers_export_*
+clean_phone_numbers_*
+knitting_services_recent*
+sewing_services_recent*
+*.bak
+# IDEs and caches
+.vscode/
+.idea/
+.pytest_cache/
+.mypy_cache/
+# System
+.DS_Store
+# --- end recommended entries ---

@@ -1,0 +1,4 @@
+#!/bin/sh
+# No-op shim: prevents Chrome from blocking on external-protocol handlers.
+echo "$(date '+%F %T') xdg-open swallowed: $*" >> /tmp/xdg_open_calls.log
+exit 0

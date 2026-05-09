@@ -1,0 +1,3 @@
+#!/bin/sh
+echo "$(date '+%F %T') kde-open swallowed: $*" >> /tmp/xdg_open_calls.log
+exit 0

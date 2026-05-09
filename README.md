@@ -38,6 +38,7 @@ This tool helps users identify potential capstone/thesis ideas, student problems
     *   Support for **Google Gemini** (default) and **OpenAI-compatible** providers (OpenAI, Ollama, LM Studio, etc.)
     *   Configurable models (e.g., switch between Gemini 2.5 Pro, 2.0 Flash, or local LLMs)
     *   **Customizable Prompts:** Override default AI prompts via JSON configuration
+    *   **Auto Focus Mode:** synthesizes scraped posts/comments into an active research focus, opportunity map, knowledge graph, and Obsidian-ready notes
 *   **💾 Local Database Storage:** Stores scraped data and AI insights in a local SQLite database.
 *   **📊 Data Export & Statistics:** Export data to CSV/JSON formats and view detailed statistics.
 *   **💻 Advanced CLI Interface:**
@@ -254,11 +255,66 @@ python main.py <command> [options]
     python main.py scrape --group-url "GROUP_URL" [--num-posts 50] [--headless]
     ```
     > You'll be prompted securely for Facebook credentials
-    
+
+*   `scrape --ai-intent`: **AI-driven intent mode**. Tell the scraper in plain English
+    what you're looking for; the AI synthesizes a custom CSV schema (columns tailored to
+    your query), runs a cheap keyword prefilter, then per-post AI evaluation, and stops
+    once you've collected enough relevant posts.
+    ```bash
+    # Interactive (will prompt for the query):
+    python main.py scrape --group-url "GROUP_URL" --ai-intent
+
+    # Headless / scripted:
+    python main.py scrape --group-id 1 --ai-intent \
+        --intent-query "people complaining about rising food prices" \
+        --target-relevant 10 \
+        --max-posts 100 \
+        --relevance-threshold 0.6 \
+        --skip-prefilter-misses
+    ```
+    Output: `exports/<slug>-<group>-<UTC>.csv` plus a `.schema.json` sidecar describing
+    the synthesized columns. Each row includes built-in fields (`post_url`,
+    `is_relevant`, `relevance_score`, `evidence_quote`, …) and your custom
+    AI-extracted columns. Runs that hit transient AI errors are recorded with
+    `ai_status` ∈ {`ok`, `rate_limited`, `parse_error`, `network_error`,
+    `provider_error`, `skipped_prefilter`} so you can tell "AI failed" from
+    "AI said not relevant".
+
+*   `export-intent-csv`: **Plain-English CSV export from existing data**. Use this
+    when the data is already scraped and you want a spreadsheet shaped like your text
+    request. The AI synthesizes the columns, reads existing posts/comments, and writes
+    a CSV plus a `.schema.json` sidecar.
+    ```bash
+    python main.py export-intent-csv \
+        --query "people offering sewing services with phone numbers and locations" \
+        --group-id 1 \
+        --output exports/sewing_service_contacts.csv \
+        --limit 200
+    ```
+    By default it writes only rows the fresh extraction finds relevant (`--min-score 0.6`).
+    Add `--include-irrelevant` if you want every evaluated row with `ai_status`,
+    relevance score, reasoning, and blank custom fields where nothing was found.
+
 *   `process-ai`: Processes scraped posts and comments with the configured AI provider.
     ```bash
     python main.py process-ai
     ```
+    The command now reports before/after AI coverage and only treats the run as complete when every analyzable post and comment is processed. If previous failures are still inside the retry backoff window, use:
+    ```bash
+    python main.py process-ai --retry-failed
+    ```
+    To apply a new focus to data that was already processed, force a full re-read:
+    ```bash
+    python main.py focus set "Find all phone numbers and service-provider contact details"
+    python main.py process-ai --force-reprocess --retry-failed
+    ```
+    Existing AI fields are overwritten, but prior AI snapshots are archived in `AIResultsHistory`.
+
+*   `auto-focus`: Lets the AI read the highest-signal scraped posts/comments, infer practical opportunities, set the generated focus for future processing, and write an Obsidian-style markdown vault.
+    ```bash
+    python main.py auto-focus --sample-limit 80 --comments-per-post 6
+    ```
+    Output: `exports/obsidian/auto-focus-<UTC>/` with `Index.md`, `Knowledge Graph.md`, `Sources.md`, individual opportunity notes, and `report.json`.
     
 *   `view`: Views categorized posts and comments with filtering options:
     ```bash

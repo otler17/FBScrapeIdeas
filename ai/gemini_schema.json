@@ -33,6 +33,18 @@
             "reasoning": {
                 "type": "STRING",
                 "description": "Brief justification for the assigned category."
+            },
+            "relevanceScore": {
+                "type": "NUMBER",
+                "description": "0.0 to 1.0 relevance score against the active user focus, or general usefulness if no focus is set."
+            },
+            "relevanceReason": {
+                "type": "STRING",
+                "description": "One-line explanation for the relevance score."
+            },
+            "isNoise": {
+                "type": "BOOLEAN",
+                "description": "True only for spam, gibberish, broken links, or meaningless content. Off-topic human content is not noise."
             }
         },
         "required": [
@@ -41,7 +53,10 @@
             "keywords",
             "summary",
             "isPotentialIdea",
-            "reasoning"
+            "reasoning",
+            "relevanceScore",
+            "relevanceReason",
+            "isNoise"
         ]
     }
 }

@@ -36,13 +36,28 @@
                 "items": {
                     "type": "STRING"
                 }
+            },
+            "relevanceScore": {
+                "type": "NUMBER",
+                "description": "0.0 to 1.0 relevance score against the active focus, or general usefulness if no focus is set."
+            },
+            "relevanceReason": {
+                "type": "STRING",
+                "description": "One-line reason for relevance score."
+            },
+            "isNoise": {
+                "type": "BOOLEAN",
+                "description": "True only for spam/gibberish/meaningless content."
             }
         },
         "required": [
             "comment_id",
             "category",
             "sentiment",
-            "keywords"
+            "keywords",
+            "relevanceScore",
+            "relevanceReason",
+            "isNoise"
         ]
     }
 }

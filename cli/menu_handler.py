@@ -882,6 +882,11 @@ def clear_screen():
 def create_arg_parser():
     """Creates and configures the argument parser with all supported commands."""
     parser = argparse.ArgumentParser(description="University Group Insights Platform CLI")
+    parser.add_argument(
+        "--legacy-menu",
+        action="store_true",
+        help="Use the classic numbered menu instead of the rich dashboard.",
+    )
     subparsers = parser.add_subparsers(dest="command")
 
     scrape_parser = subparsers.add_parser(
@@ -901,6 +906,48 @@ def create_arg_parser():
         action="store_true",
         help="Run the browser in headless mode (no GUI).",
     )
+    scrape_parser.add_argument(
+        "--ai-intent",
+        action="store_true",
+        help="Enable AI-driven intent mode: ask what you're looking for, "
+        "synthesize a custom CSV schema, filter & extract per-post.",
+    )
+    scrape_parser.add_argument(
+        "--intent-query",
+        default=None,
+        help="Natural-language description of what you're looking for. "
+        "If omitted with --ai-intent and stdin is a TTY, you will be "
+        "prompted; otherwise the run aborts.",
+    )
+    scrape_parser.add_argument(
+        "--target-relevant",
+        type=int,
+        default=10,
+        help="With --ai-intent: stop once this many posts pass the relevance "
+        "threshold (default: 10).",
+    )
+    scrape_parser.add_argument(
+        "--max-posts",
+        type=int,
+        default=100,
+        help="With --ai-intent: hard cap on posts to evaluate (default: 100). "
+        "Overrides --num-posts when --ai-intent is set.",
+    )
+    scrape_parser.add_argument(
+        "--relevance-threshold",
+        type=float,
+        default=0.6,
+        help="With --ai-intent: minimum AI relevance score (0..1) to count a "
+        "post as relevant (default: 0.6).",
+    )
+    scrape_parser.add_argument(
+        "--skip-prefilter-misses",
+        action="store_true",
+        help="With --ai-intent: skip deep-comment fetch AND AI evaluation for "
+        "posts that fail the cheap keyword prefilter. Saves time on "
+        "noisy groups; misses are still written to the CSV with "
+        "ai_status=skipped_prefilter.",
+    )
 
     process_ai_parser = subparsers.add_parser(
         "process-ai",
@@ -908,6 +955,16 @@ def create_arg_parser():
     )
     process_ai_parser.add_argument(
         "--group-id", type=int, help="Only process posts from this group ID."
+    )
+    process_ai_parser.add_argument(
+        "--retry-failed",
+        action="store_true",
+        help="Include rows currently inside AI retry backoff. Use when you need a full coverage retry now.",
+    )
+    process_ai_parser.add_argument(
+        "--force-reprocess",
+        action="store_true",
+        help="Re-read and overwrite all analyzable posts/comments, including already processed rows. Prior AI snapshots are archived.",
     )
 
     view_parser = subparsers.add_parser("view", help="Display posts from the database.")
@@ -961,6 +1018,61 @@ def create_arg_parser():
         help="Filter for posts marked as potential ideas.",
     )
 
+    intent_csv_parser = subparsers.add_parser(
+        "export-intent-csv",
+        help="Generate a custom CSV from existing scraped data using a plain-English goal.",
+    )
+    intent_csv_parser.add_argument(
+        "--query",
+        required=True,
+        help='Plain-English CSV goal, e.g. "people offering sewing services with phone numbers".',
+    )
+    intent_csv_parser.add_argument(
+        "--output",
+        default="exports/intent_csv",
+        help="CSV file path or output directory (default: exports/intent_csv).",
+    )
+    intent_csv_parser.add_argument("--group-id", type=int, help="Limit export to one group.")
+    intent_csv_parser.add_argument("--keyword", help="Pre-filter posts/comments by keyword.")
+    intent_csv_parser.add_argument("--category", help="Pre-filter by existing AI category.")
+    intent_csv_parser.add_argument(
+        "--only-ideas",
+        action="store_true",
+        help="Only consider posts already marked as potential ideas.",
+    )
+    intent_csv_parser.add_argument(
+        "--min-ai-relevance",
+        type=float,
+        help="Only consider posts with existing AI relevance at or above this score.",
+    )
+    intent_csv_parser.add_argument(
+        "--include-noise",
+        action="store_true",
+        help="Include rows previously marked as AI noise.",
+    )
+    intent_csv_parser.add_argument(
+        "--limit",
+        type=int,
+        default=200,
+        help="Maximum posts to evaluate for the custom CSV (default: 200).",
+    )
+    intent_csv_parser.add_argument(
+        "--min-score",
+        type=float,
+        default=0.6,
+        help="Minimum fresh relevance score to write when filtering relevant rows (default: 0.6).",
+    )
+    intent_csv_parser.add_argument(
+        "--include-irrelevant",
+        action="store_true",
+        help="Write every evaluated row, including irrelevant rows with blank extracted fields.",
+    )
+    intent_csv_parser.add_argument(
+        "--no-comments",
+        action="store_true",
+        help="Do not include comments as context during AI extraction.",
+    )
+
     add_group_parser = subparsers.add_parser("add-group", help="Add a new Facebook group to track.")
     add_group_parser.add_argument("--name", required=True, help="Name of the Facebook group.")
     add_group_parser.add_argument("--url", required=True, help="URL of the Facebook group.")
@@ -979,6 +1091,79 @@ def create_arg_parser():
     )
 
     subparsers.add_parser("setup", help="Run the setup wizard to configure credentials.")
+
+    prune_exports_parser = subparsers.add_parser(
+        "prune-exports",
+        help="Delete export files (CSV/JSON/schema) older than N days.",
+    )
+    prune_exports_parser.add_argument(
+        "--days",
+        type=int,
+        default=30,
+        help="Delete export files older than this many days (default: 30).",
+    )
+    prune_exports_parser.add_argument(
+        "--dir",
+        default="exports",
+        help="Directory to prune (default: exports).",
+    )
+    prune_exports_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="List files that would be deleted, but do not delete.",
+    )
+
+    focus_parser = subparsers.add_parser(
+        "focus",
+        help="Manage the analysis focus (what you're looking for).",
+    )
+    focus_sub = focus_parser.add_subparsers(dest="focus_action")
+    focus_sub.add_parser("show", help="Show the active focus (default).")
+    focus_set = focus_sub.add_parser("set", help="Set the active focus text.")
+    focus_set.add_argument("text", help="Free-text focus description.")
+    focus_sub.add_parser("clear", help="Clear the active focus.")
+    focus_sub.add_parser("list", help="List historical focus entries.")
+
+    auto_focus_parser = subparsers.add_parser(
+        "auto-focus",
+        help="Analyze scraped data, infer useful opportunities, set focus, and export Obsidian notes.",
+    )
+    auto_focus_parser.add_argument(
+        "--sample-limit",
+        type=int,
+        default=80,
+        help="Maximum posts to sample for the opportunity report (default: 80).",
+    )
+    auto_focus_parser.add_argument(
+        "--comments-per-post",
+        type=int,
+        default=6,
+        help="Maximum high-signal comments per sampled post (default: 6).",
+    )
+    auto_focus_parser.add_argument(
+        "--output-dir",
+        default="exports/obsidian",
+        help="Directory where Obsidian-style markdown vaults are written.",
+    )
+    auto_focus_parser.add_argument(
+        "--no-activate",
+        action="store_true",
+        help="Do not set the generated focus as the active analysis focus.",
+    )
+
+    agent_parser = subparsers.add_parser(
+        "agent",
+        help="Conversational AI agent: tell it your purpose and it picks the tools.",
+    )
+    agent_parser.add_argument(
+        "--task",
+        help="One-shot task — agent runs without asking for follow-ups.",
+    )
+    agent_parser.add_argument(
+        "--auto",
+        action="store_true",
+        help="Auto-confirm mutating tools (scrape, process_ai, set_focus, etc.).",
+    )
 
     return parser
 
@@ -1000,6 +1185,7 @@ def run_interactive_menu(command_handlers):
         print("   - Process Posts & Comments with AI")
         print("   - Categorizes content and analyzes sentiment")
         print("   - Supports Gemini and OpenAI-compatible providers")
+        print("   - Auto-focus turns scraped data into opportunity maps and Obsidian notes")
         print("\n3. Data Access & Filtering:")
         print("   - Browse Posts with Author Details & Comments")
         print("   - Filter by category, date, author, keywords")
@@ -1067,7 +1253,14 @@ def run_interactive_menu(command_handlers):
                         input("\nPress Enter to continue...")
                         continue
 
-                asyncio.run(command_handlers["process_ai"]())
+                print("\nAI Processing Options:")
+                print("1. Process unprocessed posts/comments")
+                print("2. Auto-focus opportunity report + Obsidian notes")
+                sub_choice = input("\nEnter your choice (1-2, default: 1): ").strip()
+                if sub_choice == "2":
+                    command_handlers["auto_focus"]()
+                else:
+                    asyncio.run(command_handlers["process_ai"]())
             except KeyboardInterrupt:
                 print("\nOperation cancelled by user.")
             except Exception as e:
@@ -1258,10 +1451,25 @@ def handle_cli_arguments(args, command_handlers):
                     print("Error: Invalid Facebook group URL provided.")
                     return
                 command_handlers["scrape"](
-                    args.group_url, args.group_id, args.num_posts, args.headless
+                    args.group_url,
+                    args.group_id,
+                    args.num_posts,
+                    args.headless,
+                    ai_intent=args.ai_intent,
+                    intent_query=args.intent_query,
+                    target_relevant=args.target_relevant,
+                    max_posts=args.max_posts,
+                    relevance_threshold=args.relevance_threshold,
+                    skip_prefilter_misses=args.skip_prefilter_misses,
                 )
             elif args.command == "process-ai":
-                asyncio.run(command_handlers["process_ai"](args.group_id))
+                asyncio.run(
+                    command_handlers["process_ai"](
+                        args.group_id,
+                        retry_failed=args.retry_failed,
+                        force_reprocess=args.force_reprocess,
+                    )
+                )
             elif args.command == "view":
                 filters = {
                     "category": args.category,
@@ -1277,6 +1485,8 @@ def handle_cli_arguments(args, command_handlers):
                 command_handlers["view"](args.group_id, filters, args.limit)
             elif args.command == "export-data":
                 command_handlers["export"](args)
+            elif args.command == "export-intent-csv":
+                command_handlers["export_intent_csv"](args)
             elif args.command == "add-group":
                 # Validate URL for add-group command
                 if not validate_facebook_url(args.url):
@@ -1293,6 +1503,27 @@ def handle_cli_arguments(args, command_handlers):
                 from config import run_setup_wizard
 
                 run_setup_wizard()
+            elif args.command == "prune-exports":
+                command_handlers["prune_exports"](args.dir, args.days, args.dry_run)
+            elif args.command == "focus":
+                action = getattr(args, "focus_action", None) or "show"
+                text = getattr(args, "text", None)
+                command_handlers["focus"](action, text)
+            elif args.command == "auto-focus":
+                command_handlers["auto_focus"](
+                    sample_limit=args.sample_limit,
+                    comments_per_post=args.comments_per_post,
+                    output_dir=args.output_dir,
+                    activate=not args.no_activate,
+                )
+            elif args.command == "agent":
+                from agent.runner import AgentRunner
+
+                runner = AgentRunner(command_handlers, auto=bool(args.auto))
+                if args.task:
+                    runner.run_turn(args.task)
+                else:
+                    runner.run_interactive()
     except KeyboardInterrupt:
         print("\nOperation cancelled by user.")
     except Exception as e:
@@ -1321,5 +1552,16 @@ def run_cli(command_handlers):
 
     if args.command:
         handle_cli_arguments(args, command_handlers)
-    else:
+        return
+
+    if getattr(args, "legacy_menu", False):
+        run_interactive_menu(command_handlers)
+        return
+
+    # Default entry: offer agent vs dashboard
+    try:
+        from cli.tui import run_dashboard, run_launcher
+
+        run_launcher(command_handlers)
+    except ImportError:
         run_interactive_menu(command_handlers)

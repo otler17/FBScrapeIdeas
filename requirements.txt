@@ -22,3 +22,6 @@ dateparser>=1.2.0,<2.0
 
 # Utilities
 tenacity>=9.0.0,<10.0
+
+# Terminal UI
+rich>=13.0.0,<16.0
